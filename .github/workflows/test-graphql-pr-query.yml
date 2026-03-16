@@ -1,0 +1,113 @@
+name: Test GraphQL PR query - base vs head repo
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: read
+
+jobs:
+  test-graphql-query:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show context variables
+        run: |
+          echo "## Context Variables" >> $GITHUB_STEP_SUMMARY
+          echo "- github.repository_owner: ${{ github.repository_owner }}" >> $GITHUB_STEP_SUMMARY
+          echo "- github.event.repository.name: ${{ github.event.repository.name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- github.event.pull_request.head.repo.owner.login: ${{ github.event.pull_request.head.repo.owner.login }}" >> $GITHUB_STEP_SUMMARY
+          echo "- github.event.pull_request.head.repo.name: ${{ github.event.pull_request.head.repo.name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- PR number: ${{ github.event.pull_request.number }}" >> $GITHUB_STEP_SUMMARY
+
+      # BROKEN approach: query using the HEAD repo (fork) - this is what failed in stale-repos
+      - name: "BROKEN: Query PR using head repo (fork)"
+        id: broken_query
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_HEAD_USER: ${{ github.event.pull_request.head.repo.owner.login }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          echo "Querying: $PR_HEAD_USER/$PR_HEAD_REPO for PR #$PR_NUMBER"
+          response=$(gh api graphql -f query="query {
+            repository(owner: \"$PR_HEAD_USER\", name: \"$PR_HEAD_REPO\") {
+              pullRequest(number: $PR_NUMBER) {
+                mergeable
+                title
+                commits(last: 1) {
+                  nodes {
+                    commit {
+                      checkSuites(first: 10) {
+                        nodes {
+                          checkRuns(first: 10) {
+                            nodes {
+                              name
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }")
+          echo "$response" | jq .
+          echo "✅ Head repo query succeeded"
+
+      # FIXED approach: query using the BASE repo (upstream) - the correct way
+      - name: "FIXED: Query PR using base repo (upstream)"
+        id: fixed_query
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          echo "Querying: $REPO_OWNER/$REPO_NAME for PR #$PR_NUMBER"
+          response=$(gh api graphql -f query="query {
+            repository(owner: \"$REPO_OWNER\", name: \"$REPO_NAME\") {
+              pullRequest(number: $PR_NUMBER) {
+                mergeable
+                title
+                commits(last: 1) {
+                  nodes {
+                    commit {
+                      checkSuites(first: 10) {
+                        nodes {
+                          checkRuns(first: 10) {
+                            nodes {
+                              name
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }")
+          echo "$response" | jq .
+          echo "✅ Base repo query succeeded"
+
+      - name: Summary
+        run: |
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## Results" >> $GITHUB_STEP_SUMMARY
+          echo "| Approach | Repo Queried | Result |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-------------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| BROKEN (head repo) | ${{ github.event.pull_request.head.repo.owner.login }}/${{ github.event.pull_request.head.repo.name }} | ${{ steps.broken_query.outcome }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| FIXED (base repo) | ${{ github.repository_owner }}/${{ github.event.repository.name }} | ${{ steps.fixed_query.outcome }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ steps.broken_query.outcome }}" = "failure" ] && [ "${{ steps.fixed_query.outcome }}" = "success" ]; then
+            echo "**For fork PRs:** Head repo query fails, base repo query succeeds. Fix confirmed!" >> $GITHUB_STEP_SUMMARY
+          elif [ "${{ steps.broken_query.outcome }}" = "success" ] && [ "${{ steps.fixed_query.outcome }}" = "success" ]; then
+            echo "**For same-repo PRs:** Both work because head and base are the same repo. Fork PR needed to see the difference." >> $GITHUB_STEP_SUMMARY
+          fi
